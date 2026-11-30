@@ -2763,11 +2763,19 @@ ${betaBannerJS()}
 
   if (stripe) {
   /**
-   * GET /manage?email=user@example.com
+   * GET /dashboard/manage (and legacy /manage → redirect)
    * Creates a Stripe Billing Portal session for subscription self-management
    * (upgrade, downgrade, cancel, update payment method) and redirects to it.
    */
-  router.get("/manage", async (req: Request, res: Response) => {
+  // The session cookie is scoped to Path=/dashboard, so the browser never sends
+  // it to /manage — the handler below must live under /dashboard or a logged-in
+  // subscriber is bounced back to the login page. /manage stays as a redirect
+  // for links already sent in emails.
+  router.get("/manage", (_req: Request, res: Response) => {
+    res.redirect(302, `${baseUrl}/dashboard/manage`);
+  });
+
+  router.get("/dashboard/manage", async (req: Request, res: Response) => {
     try {
       // AUTHORIZATION: the billing portal grants full control over a subscription
       // (view invoices, change payment method, cancel). Identify the user from
