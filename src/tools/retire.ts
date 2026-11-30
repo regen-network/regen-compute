@@ -22,6 +22,23 @@ function resultToMarkdown(result: RetirementResult): { content: Array<{ type: "t
     );
   }
 
+  if (result.status === "pending") {
+    return {
+      content: [{
+        type: "text" as const,
+        text: [
+          `## Retirement submitted, not yet confirmed`,
+          ``,
+          `The transaction was broadcast to Regen Ledger but was not confirmed before the timeout. It may still be included.`,
+          ``,
+          `**Do not retry yet.** Check the transaction first, or the credits could be retired twice:`,
+          `- Transaction hash: \`${result.txHash}\``,
+          `- Use get_retirement_certificate with this hash in a minute or two.`,
+        ].join("\n"),
+      }],
+    };
+  }
+
   // Success path
   const lines: string[] = [
     `## Ecocredit Retirement Successful`,

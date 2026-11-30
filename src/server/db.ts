@@ -461,6 +461,26 @@ export function getDb(dbPath = "data/regen-compute.db"): Database.Database {
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
   )`);
 
+  // Migration: idempotency records for spend endpoints (POST /api/v1/retire).
+  _db.exec(`CREATE TABLE IF NOT EXISTS api_idempotency (
+    user_id INTEGER NOT NULL,
+    idem_key TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'in_progress',
+    http_status INTEGER,
+    response_json TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_id, idem_key)
+  )`);
+
+  // Migration: one registry profile sync per Checkout session.
+  _db.exec(`CREATE TABLE IF NOT EXISTS profile_sync_sessions (
+    session_id TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  )`);
+
   // Backfill referral codes for users that don't have one
   const usersWithoutCodes = _db.prepare(
     "SELECT id FROM users WHERE referral_code IS NULL"
@@ -1858,4 +1878,67 @@ export function getApiUsageByDay(db: Database.Database, userId: number, days = 1
     GROUP BY date(created_at)
     ORDER BY day ASC
   `).all(userId, `-${days}`) as ApiUsageDay[];
+}
+
+// --- Idempotency (spend endpoints) ---
+
+export type IdempotencyBegin =
+  | { state: "new" }
+  | { state: "replay"; httpStatus: number; body: unknown }
+  | { state: "in_progress" }
+  | { state: "mismatch" };
+
+/**
+ * Claim an idempotency key for a user. Atomic: exactly one caller gets "new".
+ * A finished key replays its stored response; an unfinished one reports
+ * "in_progress"; the same key with a different request body is a "mismatch".
+ */
+export function beginIdempotentRequest(
+  db: Database.Database,
+  userId: number,
+  key: string,
+  requestHash: string
+): IdempotencyBegin {
+  const inserted = db.prepare(
+    "INSERT OR IGNORE INTO api_idempotency (user_id, idem_key, request_hash) VALUES (?, ?, ?)"
+  ).run(userId, key, requestHash);
+  if (inserted.changes === 1) return { state: "new" };
+
+  const row = db.prepare(
+    "SELECT request_hash, status, http_status, response_json FROM api_idempotency WHERE user_id = ? AND idem_key = ?"
+  ).get(userId, key) as
+    | { request_hash: string; status: string; http_status: number | null; response_json: string | null }
+    | undefined;
+  if (!row) return { state: "new" };
+  if (row.request_hash !== requestHash) return { state: "mismatch" };
+  if (row.status === "done" && row.response_json) {
+    return { state: "replay", httpStatus: row.http_status ?? 200, body: JSON.parse(row.response_json) };
+  }
+  return { state: "in_progress" };
+}
+
+/** Store the final response for an idempotency key so retries replay it. */
+export function finishIdempotentRequest(
+  db: Database.Database,
+  userId: number,
+  key: string,
+  httpStatus: number,
+  body: unknown
+): void {
+  db.prepare(
+    "UPDATE api_idempotency SET status = 'done', http_status = ?, response_json = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ? AND idem_key = ?"
+  ).run(httpStatus, JSON.stringify(body), userId, key);
+}
+
+/** Release a key whose request spent nothing, so the caller may retry with it. */
+export function releaseIdempotentRequest(db: Database.Database, userId: number, key: string): void {
+  db.prepare("DELETE FROM api_idempotency WHERE user_id = ? AND idem_key = ? AND status = 'in_progress'").run(userId, key);
+}
+
+/** True exactly once per Checkout session: the caller may run the registry profile sync. */
+export function claimProfileSyncSession(db: Database.Database, sessionId: string, userId: number): boolean {
+  const r = db.prepare(
+    "INSERT OR IGNORE INTO profile_sync_sessions (session_id, user_id) VALUES (?, ?)"
+  ).run(sessionId, userId);
+  return r.changes === 1;
 }

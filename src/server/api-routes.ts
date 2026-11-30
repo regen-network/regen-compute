@@ -35,6 +35,9 @@ import {
   getExpiringCryptoSubscribers,
   getAllSubscribersByUserId,
   debitBalance,
+  beginIdempotentRequest,
+  finishIdempotentRequest,
+  releaseIdempotentRequest,
   type User,
 } from "./db.js";
 import { sendTelegram } from "../services/admin-telegram.js";
@@ -42,7 +45,9 @@ import { estimateFootprint } from "../services/estimator.js";
 import { getRetirementById, getRetirementStats, getOrderStats } from "../services/indexer.js";
 import { listCreditClasses, listSellOrders, listProjects } from "../services/ledger.js";
 import { getRecentOrders } from "../services/indexer.js";
-import { executeRetirement } from "../services/retirement.js";
+import { executeRetirement, type RetirementResult } from "../services/retirement.js";
+import { getTxResult } from "../services/wallet.js";
+import { createHash } from "crypto";
 import { verifyPayment, getEvmChainCoingeckoId } from "../services/crypto-verify.js";
 import { toUsdCents } from "../services/crypto-price.js";
 import { deriveSubscriberAddress } from "../services/subscriber-wallet.js";
@@ -489,6 +494,11 @@ export function createApiRoutes(
   }
 
   // --- POST /api/v1/retire ---
+  // Users with a retirement currently executing or awaiting on-chain confirmation.
+  // One at a time per user: closes the read-balance → spend → debit race and stops
+  // a client that timed out from firing a second retirement while the first is live.
+  const retireInFlight = new Set<number>();
+
   router.post("/api/v1/retire", async (req: Request, res: Response) => {
     const user = getUser(req);
     if (!user) return;
@@ -500,15 +510,50 @@ export function createApiRoutes(
       return;
     }
 
+    // Optional idempotency key: a retried request with the same key returns the
+    // original outcome instead of retiring again.
+    const idemRaw = req.get("Idempotency-Key") ?? req.body?.idempotency_key;
+    let idemKey: string | null = null;
+    if (idemRaw !== undefined && idemRaw !== null && idemRaw !== "") {
+      if (typeof idemRaw !== "string" || !/^[A-Za-z0-9_.:-]{8,128}$/.test(idemRaw)) {
+        apiError(res, 400, "INVALID_REQUEST", "Idempotency-Key must be 8-128 characters: letters, digits, _ . : -");
+        return;
+      }
+      idemKey = idemRaw;
+    }
+    const requestHash = createHash("sha256")
+      .update(JSON.stringify([credit_class ?? null, quantity ?? null, beneficiary_name ?? null, jurisdiction ?? null, reason ?? null]))
+      .digest("hex");
+
     // Authorization: this endpoint spends the shared operator wallet. Re-read the
     // caller's CURRENT balance and only allow spend up to that balance, debiting it
-    // atomically after the retirement. Without this, any valid API key could drain
-    // the wallet. Admins are exempt (operator/testing use).
+    // after the retirement. No admin exemption: an API key alone must never unlock
+    // uncapped operator-wallet spend (a stolen admin key was used here in Nov 2026).
     const freshUser = getUserByApiKey(db, user.api_key) ?? user;
-    // No admin exemption: an API key alone must never unlock uncapped operator-wallet spend
-    // (a stolen admin key was used against this endpoint in Nov 2026).
-    const isAdmin = false as boolean;
-    if (!isAdmin && freshUser.balance_cents <= 0) {
+
+    if (idemKey) {
+      // Look for a finished or running request BEFORE the balance check, so a retry
+      // of a retirement that used up the balance still gets its original answer.
+      const begun = beginIdempotentRequest(db, freshUser.id, idemKey, requestHash);
+      if (begun.state === "replay") {
+        res.setHeader("Idempotent-Replay", "true");
+        res.status(begun.httpStatus).json(begun.body);
+        return;
+      }
+      if (begun.state === "mismatch") {
+        apiError(res, 422, "IDEMPOTENCY_KEY_REUSED", "This Idempotency-Key was already used with a different request body.");
+        return;
+      }
+      if (begun.state === "in_progress") {
+        res.setHeader("Retry-After", "15");
+        apiError(res, 409, "RETIREMENT_IN_PROGRESS", "A retirement with this Idempotency-Key is still being processed. Retry the same request shortly to get its result.");
+        return;
+      }
+    }
+    const releaseKey = () => { if (idemKey) releaseIdempotentRequest(db, freshUser.id, idemKey); };
+
+    if (freshUser.balance_cents <= 0) {
+      releaseKey();
       apiError(
         res, 402, "INSUFFICIENT_BALANCE",
         "Retiring credits requires a prepaid balance. Top up to enable on-demand retirement.",
@@ -516,6 +561,63 @@ export function createApiRoutes(
       );
       return;
     }
+
+    if (retireInFlight.has(freshUser.id)) {
+      releaseKey();
+      res.setHeader("Retry-After", "15");
+      apiError(res, 409, "RETIREMENT_IN_PROGRESS", "Another retirement for this account is still being processed. Wait for it to finish before starting a new one.");
+      return;
+    }
+    retireInFlight.add(freshUser.id);
+    let holdLock = false; // true when a background task takes over releasing the lock
+
+    const chargeUser = (result: RetirementResult): void => {
+      const chargeCents = result.costCents ?? 0;
+      if (chargeCents <= 0) return;
+      const debit = debitBalance(
+        db, freshUser.id, chargeCents,
+        `On-demand retirement (${credit_class || "mixed"})`,
+        result.txHash, credit_class, result.creditsRetired ? parseFloat(result.creditsRetired) : undefined
+      );
+      if (!debit.success) {
+        // Cost was capped to balance, so this should not happen. Credits are
+        // already retired — alert for reconciliation.
+        const alertMsg =
+          `⚠️ API retire: balance debit FAILED after on-chain retirement.\n` +
+          `user=${freshUser.id} tx=${result.txHash} cost=$${(chargeCents / 100).toFixed(2)}\n` +
+          `Credits retired but user NOT charged — reconcile.`;
+        console.error(alertMsg);
+        sendTelegram(alertMsg).catch(() => {});
+      }
+    };
+
+    const successBody = (result: RetirementResult) => {
+      const batches = (result.batches ?? []).map((b) => ({
+        batch_denom: b.batchDenom,
+        class_id: b.classId,
+        project_id: b.projectId,
+        amount: b.amount,
+      }));
+      // The certificate page resolves by transaction hash once the indexer has the
+      // retirement (usually under a minute), so we do not block the response on it.
+      const certRef = result.certificateId ?? result.txHash ?? null;
+      return {
+        status: "success",
+        tx_hash: result.txHash,
+        credits_retired: result.creditsRetired,
+        cost: result.cost,
+        block_height: result.blockHeight ?? null,
+        certificate_id: result.certificateId ?? null,
+        certificate_url: certRef ? `${baseUrl}/impact/${encodeURIComponent(certRef)}` : null,
+        jurisdiction: result.jurisdiction,
+        reason: result.reason,
+        beneficiary_name: result.beneficiaryName ?? null,
+        remaining_balance_cents: getUserByApiKey(db, freshUser.api_key)?.balance_cents ?? null,
+        batches,
+        class_ids: [...new Set(batches.map((b) => b.class_id))],
+        project_ids: [...new Set(batches.map((b) => b.project_id))],
+      };
+    };
 
     try {
       const result = await executeRetirement({
@@ -525,57 +627,65 @@ export function createApiRoutes(
         jurisdiction,
         reason,
         // Cap spend at the caller's balance so cost can never exceed what they paid.
-        maxCostCents: isAdmin ? undefined : freshUser.balance_cents,
+        maxCostCents: freshUser.balance_cents,
+        // Respond once the transaction is confirmed; don't hold the request for the indexer.
+        skipIndexerWait: true,
       });
 
-      // Charge the caller's own prepaid balance for a successful on-chain retirement.
-      if (result.status === "success" && !isAdmin) {
-        const chargeCents = result.costCents ?? 0;
-        if (chargeCents > 0) {
-          const debit = debitBalance(
-            db, freshUser.id, chargeCents,
-            `On-demand retirement (${credit_class || "mixed"})`,
-            result.txHash, credit_class, result.creditsRetired ? parseFloat(result.creditsRetired) : undefined
-          );
-          if (!debit.success) {
-            // Cost was capped to balance, so this should not happen except under a
-            // concurrent race. Credits are already retired — alert for reconciliation.
+      if (result.status === "success") {
+        chargeUser(result);
+        const body = successBody(result);
+        if (idemKey) finishIdempotentRequest(db, freshUser.id, idemKey, 200, body);
+        res.json(body);
+      } else if (result.status === "pending") {
+        // Broadcast, but inclusion not confirmed in time. Tell the caller, keep the
+        // account locked, and resolve it in the background.
+        const body = {
+          status: "pending",
+          tx_hash: result.txHash,
+          credits_requested: result.creditsRetired,
+          cost: result.cost,
+          message:
+            "The retirement was submitted to Regen Ledger but is not yet confirmed. Do not start a new retirement: " +
+            "repeat this request with the same Idempotency-Key, or look up tx_hash, to see the outcome.",
+        };
+        if (idemKey) finishIdempotentRequest(db, freshUser.id, idemKey, 202, body);
+        res.status(202).json(body);
+
+        holdLock = true;
+        (async () => {
+          try {
+            for (let i = 0; i < 50; i++) {
+              await new Promise((r) => setTimeout(r, 6000));
+              const tx = await getTxResult(result.txHash!).catch(() => null);
+              if (!tx) continue;
+              if (tx.code === 0) {
+                const confirmed: RetirementResult = { ...result, status: "success", blockHeight: tx.height };
+                chargeUser(confirmed);
+                if (idemKey) finishIdempotentRequest(db, freshUser.id, idemKey, 200, successBody(confirmed));
+                console.log(`API retire: pending tx ${result.txHash} confirmed at height ${tx.height} (user ${freshUser.id})`);
+              } else {
+                if (idemKey) finishIdempotentRequest(db, freshUser.id, idemKey, 200, {
+                  status: "failed",
+                  tx_hash: result.txHash,
+                  message: "The transaction was rejected on-chain. No credits were retired and your balance was not charged.",
+                });
+                console.warn(`API retire: pending tx ${result.txHash} rejected on-chain code=${tx.code} (user ${freshUser.id})`);
+              }
+              return;
+            }
             const alertMsg =
-              `⚠️ API retire: balance debit FAILED after on-chain retirement.\n` +
-              `user=${freshUser.id} tx=${result.txHash} cost=$${(chargeCents / 100).toFixed(2)}\n` +
-              `Credits retired but user NOT charged — reconcile.`;
+              `⚠️ API retire: tx ${result.txHash} still unconfirmed after 5 min.\n` +
+              `user=${freshUser.id} cost=$${((result.costCents ?? 0) / 100).toFixed(2)} — NOT charged. Check the chain and reconcile.`;
             console.error(alertMsg);
             sendTelegram(alertMsg).catch(() => {});
+          } finally {
+            retireInFlight.delete(freshUser.id);
           }
-        }
-      }
-
-      if (result.status === "success") {
-        const batches = (result.batches ?? []).map((b) => ({
-          batch_denom: b.batchDenom,
-          class_id: b.classId,
-          project_id: b.projectId,
-          amount: b.amount,
-        }));
-        const uniqueClassIds = [...new Set(batches.map((b) => b.class_id))];
-        const uniqueProjectIds = [...new Set(batches.map((b) => b.project_id))];
-        res.json({
-          status: "success",
-          tx_hash: result.txHash,
-          credits_retired: result.creditsRetired,
-          cost: result.cost,
-          block_height: result.blockHeight,
-          certificate_id: result.certificateId ?? null,
-          certificate_url: result.certificateId ? `${baseUrl}/impact/${encodeURIComponent(result.certificateId)}` : null,
-          jurisdiction: result.jurisdiction,
-          reason: result.reason,
-          beneficiary_name: result.beneficiaryName ?? null,
-          remaining_balance_cents: result.remainingBalanceCents ?? null,
-          batches,
-          class_ids: uniqueClassIds,
-          project_ids: uniqueProjectIds,
-        });
+        })().catch(() => {});
       } else {
+        // Nothing was spent: free the key so the caller can try again with it.
+        releaseKey();
         res.json({
           status: "marketplace_link",
           marketplace_url: result.marketplaceUrl,
@@ -583,8 +693,11 @@ export function createApiRoutes(
         });
       }
     } catch (err) {
+      releaseKey();
       const msg = err instanceof Error ? err.message : String(err);
       apiError(res, 500, "INTERNAL_ERROR", `Retirement failed: ${msg}`);
+    } finally {
+      if (!holdLock) retireInFlight.delete(freshUser.id);
     }
   });
 

@@ -11,6 +11,49 @@ const REGEN_INDEXER_URL =
   process.env.REGEN_INDEXER_URL ||
   "https://api.regen.network/indexer/v1/graphql";
 
+/**
+ * Transport. api.regen.network is behind bot protection, so the MCP package on
+ * an end user's machine cannot reach the indexer directly. By default the four
+ * lookups below go through the Regen Compute server's public, cached proxy
+ * (see server/indexer-proxy.ts), falling back to a direct query if the proxy is
+ * unreachable. The web server itself (whose IP is allow-listed) calls
+ * setIndexerTransport("direct") at startup. Setting REGEN_INDEXER_URL also
+ * selects direct mode, for people running against their own indexer.
+ */
+type IndexerTransport = "direct" | "proxy";
+let transport: IndexerTransport = process.env.REGEN_INDEXER_URL ? "direct" : "proxy";
+
+export function setIndexerTransport(t: IndexerTransport): void {
+  transport = t;
+}
+
+const INDEXER_PROXY_BASE =
+  (process.env.REGEN_COMPUTE_API_URL || "https://compute.regen.network").replace(/\/+$/, "") +
+  "/api/public/indexer";
+
+async function viaProxy<T>(path: string): Promise<T> {
+  const response = await fetch(`${INDEXER_PROXY_BASE}${path}`, {
+    headers: { Accept: "application/json", "User-Agent": "regen-compute-mcp" },
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!response.ok) {
+    throw new Error(`Indexer proxy error: ${response.status} ${response.statusText}`);
+  }
+  return (await response.json()) as T;
+}
+
+/** Use the proxy when selected; if it cannot be reached, try the indexer directly. */
+async function proxied<T>(path: string, pick: (body: any) => T, direct: () => Promise<T>): Promise<T> {
+  if (transport === "proxy") {
+    try {
+      return pick(await viaProxy<unknown>(path));
+    } catch {
+      // fall through to a direct query
+    }
+  }
+  return direct();
+}
+
 interface GraphQLResponse<T> {
   data: T;
   errors?: Array<{ message: string }>;
@@ -59,6 +102,16 @@ export interface Retirement {
 }
 
 export async function getRetirementById(
+  id: string
+): Promise<Retirement | null> {
+  return proxied(
+    `/retirement/${encodeURIComponent(id)}`,
+    (b) => (b?.retirement ?? null) as Retirement | null,
+    () => getRetirementByIdDirect(id)
+  );
+}
+
+async function getRetirementByIdDirect(
   id: string
 ): Promise<Retirement | null> {
   // If it looks like a base64 nodeId, look up directly
@@ -137,6 +190,17 @@ export interface RetirementStats {
 }
 
 export async function getRetirementStats(): Promise<RetirementStats> {
+  return proxied(
+    "/retirement-stats",
+    (b) => {
+      if (typeof b?.totalRetirements !== "number") throw new Error("bad proxy response");
+      return { totalRetirements: b.totalRetirements } as RetirementStats;
+    },
+    getRetirementStatsDirect
+  );
+}
+
+async function getRetirementStatsDirect(): Promise<RetirementStats> {
   const query = `
     query RetirementStats {
       allRetirements(first: 0) {
@@ -173,6 +237,19 @@ export interface MarketplaceOrder {
 }
 
 export async function getRecentOrders(
+  count: number = 10
+): Promise<MarketplaceOrder[]> {
+  return proxied(
+    `/recent-orders?count=${encodeURIComponent(String(count))}`,
+    (b) => {
+      if (!Array.isArray(b?.orders)) throw new Error("bad proxy response");
+      return b.orders as MarketplaceOrder[];
+    },
+    () => getRecentOrdersDirect(count)
+  );
+}
+
+async function getRecentOrdersDirect(
   count: number = 10
 ): Promise<MarketplaceOrder[]> {
   const query = `
@@ -237,6 +314,17 @@ export async function getNetworkStats(): Promise<NetworkStats> {
 }
 
 export async function getOrderStats(): Promise<{ totalOrders: number }> {
+  return proxied(
+    "/order-stats",
+    (b) => {
+      if (typeof b?.totalOrders !== "number") throw new Error("bad proxy response");
+      return { totalOrders: b.totalOrders };
+    },
+    getOrderStatsDirect
+  );
+}
+
+async function getOrderStatsDirect(): Promise<{ totalOrders: number }> {
   const query = `
     query OrderStats {
       allOrders(first: 0) {
@@ -251,3 +339,11 @@ export async function getOrderStats(): Promise<{ totalOrders: number }> {
 
   return { totalOrders: data.allOrders.totalCount };
 }
+
+/** Direct (non-proxied) lookups, for the server-side proxy itself. */
+export const indexerDirect = {
+  getRetirementById: getRetirementByIdDirect,
+  getRetirementStats: getRetirementStatsDirect,
+  getOrderStats: getOrderStatsDirect,
+  getRecentOrders: getRecentOrdersDirect,
+};

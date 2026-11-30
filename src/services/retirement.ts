@@ -7,6 +7,7 @@
 
 import { loadConfig, isWalletConfigured } from "../config.js";
 import { initWallet, signAndBroadcast } from "./wallet.js";
+import { TimeoutError } from "@cosmjs/stargate";
 import { selectBestOrders } from "./order-selector.js";
 import { waitForRetirement } from "./indexer.js";
 import { CryptoPaymentProvider } from "./payment/crypto.js";
@@ -28,6 +29,13 @@ export interface RetirementParams {
    * user's prepaid balance. Omit for no cap (e.g. the MCP direct-retirement path).
    */
   maxCostCents?: number;
+  /**
+   * Return as soon as the transaction is confirmed on-chain, without polling the
+   * indexer for the certificate record (up to ~30 s more). HTTP callers set this
+   * so a request stays well inside proxy timeouts; the certificate is reachable
+   * by transaction hash once indexed.
+   */
+  skipIndexerWait?: boolean;
 }
 
 export interface RetiredBatch {
@@ -38,7 +46,12 @@ export interface RetiredBatch {
 }
 
 export interface RetirementResult {
-  status: "success" | "marketplace_fallback";
+  /**
+   * "pending": the transaction was broadcast but its inclusion was not confirmed
+   * within the broadcast timeout. It may still land. Callers must NOT retry;
+   * resolve it by looking the transaction hash up on-chain.
+   */
+  status: "success" | "marketplace_fallback" | "pending";
   txHash?: string;
   creditsRetired?: string;
   cost?: string;
@@ -291,6 +304,32 @@ export async function executeRetirement(params: RetirementParams): Promise<Retir
     try {
       txResult = await signAndBroadcast(msgs);
     } catch (err) {
+      if (err instanceof TimeoutError) {
+        // Broadcast went out but was not seen in a block in time. It can still be
+        // included, so this is NOT a failure and must not be retried blindly.
+        return {
+          status: "pending",
+          txHash: err.txId.toLowerCase(),
+          creditsRetired: selection.totalQuantity,
+          cost: formatAmount(selection.totalCostMicro, selection.exponent, selection.displayDenom),
+          costCents,
+          jurisdiction: retireJurisdiction,
+          reason: retireReason,
+          beneficiaryName,
+          batches: selection.orders.map((order) => {
+            const parts = order.batchDenom.split("-");
+            return {
+              batchDenom: order.batchDenom,
+              classId: parts[0] ?? order.batchDenom,
+              projectId: parts.slice(0, 2).join("-"),
+              amount: order.quantity,
+            };
+          }),
+          message:
+            "The retirement transaction was submitted but not yet confirmed on-chain. " +
+            "Do not retry: check the transaction hash to see whether it was included.",
+        };
+      }
       try { await provider.refundPayment(auth.id); } catch { /* ignore */ }
       const errMsg = err instanceof Error ? err.message : String(err);
       return fallback(`Transaction broadcast failed: ${errMsg}`, params);
@@ -328,7 +367,9 @@ export async function executeRetirement(params: RetirementParams): Promise<Retir
       }
     }
 
-    const retirement = await waitForRetirement(txResult.transactionHash);
+    const retirement = params.skipIndexerWait
+      ? null
+      : await waitForRetirement(txResult.transactionHash);
 
     const displayCost = formatAmount(selection.totalCostMicro, selection.exponent, selection.displayDenom);
 

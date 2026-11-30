@@ -47,6 +47,7 @@ import {
   updateScheduledRetirement,
   cancelScheduledRetirements,
   setUserDisplayName,
+  claimProfileSyncSession,
   getSubscriberByUserId,
   getCumulativeAttribution,
   isEventProcessed,
@@ -192,6 +193,8 @@ export function createRoutes(stripe: Stripe | null, db: Database.Database, baseU
 
   // Rate limiter for abuse-sensitive money endpoints (Stripe session creation, debit).
   const moneyLimiter = ipRateLimiter(20);
+  // Each call can trigger a login against the Regen registry API (10/min per IP there).
+  const profileLimiter = ipRateLimiter(5);
 
   // --- Public routes ---
 
@@ -2882,7 +2885,7 @@ ${betaBannerJS()}
 
   // --- Profile endpoints ---
 
-  router.post("/profile/display-name", async (req: Request, res: Response) => {
+  router.post("/profile/display-name", profileLimiter, async (req: Request, res: Response) => {
     try {
       const { session_id, display_name } = req.body ?? {};
       if (!session_id || typeof session_id !== "string") {
@@ -2917,6 +2920,13 @@ ${betaBannerJS()}
       }
       if (!userWasCreatedForSession(user, session)) {
         res.status(403).json({ error: "Sign in to your dashboard to change your profile" });
+        return;
+      }
+
+      // One profile update (and one registry sync) per Checkout session. Later
+      // changes go through the signed-in dashboard.
+      if (!claimProfileSyncSession(db, session.id, user.id)) {
+        res.status(409).json({ error: "Your display name was already set for this checkout." });
         return;
       }
 

@@ -15,6 +15,8 @@
  * API routes require STRIPE_SECRET_KEY (for the DB / API key system).
  */
 
+import { createIndexerProxyRoutes } from "./indexer-proxy.js";
+import { setIndexerTransport } from "../services/indexer.js";
 import { join } from "path";
 import { readFileSync } from "fs";
 import { createHash, timingSafeEqual } from "crypto";
@@ -60,6 +62,10 @@ export function startServer(options: { port?: number; dbPath?: string } = {}) {
   // Behind a local reverse proxy (Caddy): take the client IP from X-Forwarded-For so
   // per-IP rate limits are per client, not one shared bucket for 127.0.0.1.
   app.set("trust proxy", "loopback");
+
+  // This process is the server: query the indexer directly (its IP is allow-listed)
+  // rather than through its own public proxy.
+  setIndexerTransport("direct");
 
   // Agent view middleware — intercepts ?view=agent on any page, mount first
   const agentViewRoutes = createAgentViewRoutes(baseUrl);
@@ -498,6 +504,9 @@ export function startServer(options: { port?: number; dbPath?: string } = {}) {
   // Stripe-dependent routes like /subscribe, /checkout, /webhook, /success, /manage
   // are conditionally registered inside createRoutes when stripe is non-null)
   const routes = createRoutes(stripe, db, baseUrl, config);
+  // Public, cached, rate-limited indexer lookups for the MCP package
+  app.use(createIndexerProxyRoutes());
+
   app.use(routes);
 
   // Research page (static, no dependencies)

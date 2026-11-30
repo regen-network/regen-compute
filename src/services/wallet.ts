@@ -75,3 +75,16 @@ export async function signAndBroadcast(
   const { address, client } = await initWallet();
   return client.signAndBroadcast(address, messages, "auto");
 }
+
+/**
+ * Look up a transaction by hash. Returns null if the chain has not included it
+ * (yet). Used to resolve a broadcast whose confirmation timed out.
+ */
+export async function getTxResult(
+  txHash: string
+): Promise<{ code: number; height: number; rawLog: string } | null> {
+  const { client } = await initWallet();
+  const tx = await client.getTx(txHash.toUpperCase());
+  if (!tx) return null;
+  return { code: tx.code, height: tx.height, rawLog: tx.rawLog ?? "" };
+}
