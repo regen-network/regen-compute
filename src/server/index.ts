@@ -195,7 +195,7 @@ export function startServer(options: { port?: number; dbPath?: string } = {}) {
     res.setHeader("Cache-Control", "public, max-age=86400");
     res.json({
       name: "regen-compute",
-      version: "0.3.4",
+      version: "0.3.5",
       description: "Ecological accountability for AI compute — retire verified ecocredits on Regen Network",
       transport: ["stdio"],
       install: "npx regen-compute",

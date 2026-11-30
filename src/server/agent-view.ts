@@ -96,7 +96,7 @@ export function createAgentViewRoutes(baseUrl: string): Router {
   <div class="container">
     <div style="margin-bottom: 24px;">
       <span class="dim">$</span> <span class="bright">regen-compute</span> <span class="dim">--interface agent --page ${page}</span>
-      <h1>> REGENERATIVE COMPUTE v0.3.4 — AGENT INTERFACE</h1>
+      <h1>> REGENERATIVE COMPUTE v0.3.5 — AGENT INTERFACE</h1>
       <span class="dim">  Ecological accountability for AI compute via Regen Network</span>
     </div>
 

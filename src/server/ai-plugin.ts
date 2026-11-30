@@ -254,7 +254,7 @@ ${brandBreadcrumb(baseUrl, "AI Plugin", "ai-plugin")}
   "downloadUrl": "https://www.npmjs.com/package/regen-compute",
   "installUrl": "https://www.npmjs.com/package/regen-compute",
   "softwareRequirements": "Node.js 20+",
-  "softwareVersion": "0.3.4",
+  "softwareVersion": "0.3.5",
   "license": "https://opensource.org/licenses/Apache-2.0",
   "inLanguage": "en",
   "provider": {
@@ -546,7 +546,7 @@ ${brandBreadcrumb(baseUrl, "AI Plugin", "ai-plugin")}
         <a class="regen-btn regen-btn--outline regen-btn--sm" href="https://github.com/regen-network/regen-compute" target="_blank" rel="noopener">GitHub</a>
         <a class="regen-btn regen-btn--outline regen-btn--sm" href="https://www.npmjs.com/package/regen-compute" target="_blank" rel="noopener">npm</a>
       </div>
-      <p style="font-size:13px;color:var(--color-muted);">Current version: <code class="regen-code">v0.3.4</code> &middot; License: MIT &middot; Node.js &ge; 20</p>
+      <p style="font-size:13px;color:var(--color-muted);">Current version: <code class="regen-code">v0.3.5</code> &middot; License: MIT &middot; Node.js &ge; 20</p>
     </section>
 
   </div>
