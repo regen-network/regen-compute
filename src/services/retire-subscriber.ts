@@ -359,24 +359,29 @@ export async function retireForSubscriber(options: {
     classTypeMap.set(cls.id, cls.credit_type_abbrev);
   }
 
-  // Payment denom. Budgets are in USD cents and are converted to token units
+  // Payment denoms. Budgets are in USD cents and are converted to token units
   // 1:1 (cents → micro-USDC), with no price feed. So only USDC-priced sell
   // orders are safe to buy: a REGEN-priced order would treat 1 REGEN as $1,
   // book the leg as fully spent, and retire almost nothing (Dec 1, 2026:
   // 56¢ leg on C02-004 order #37 paid 0.55 REGEN ≈ $0.0004). Batches with no
   // USDC-priced order drop out and their budget goes to the remaining batches.
-  const usdcDenom = allowedDenoms.find(
-    (d) => d.display_denom === "USDC" || d.display_denom === "eUSDC" ||
-           d.bank_denom.includes("usdc") || d.bank_denom.includes("erc20")
+  // The marketplace allows several USDC denoms (USDC.axl, USDC.grv, uusdc);
+  // any of them with 6 decimals is eligible.
+  const usdcDenoms = allowedDenoms.filter(
+    (d) => d.exponent === 6 &&
+           (/usdc/i.test(d.display_denom) || d.bank_denom.includes("usdc"))
   );
-  const paymentDenom = usdcDenom;
-  const denomExponent = paymentDenom?.exponent ?? 6;
-  const denomBankDenom = paymentDenom?.bank_denom ?? "";
+  const usdcBankDenoms = new Set(usdcDenoms.map((d) => d.bank_denom));
+  const denomExponent = 6;
+  // Preferred denom when several are available: one the master wallet holds.
+  const denomBankDenom =
+    usdcDenoms.find((d) => walletBalanceDenoms.has(d.bank_denom))?.bank_denom ??
+    usdcDenoms[0]?.bank_denom ?? "";
 
   const now = new Date();
   const eligibleOrders = sellOrders.filter((order) => {
     if (!selectedBatchDenoms.includes(order.batch_denom)) return false;
-    if (!denomBankDenom || order.ask_denom !== denomBankDenom) return false;
+    if (!usdcBankDenoms.has(order.ask_denom)) return false;
     if (order.expiration && new Date(order.expiration) <= now) return false;
     if (parseFloat(order.quantity) <= 0) return false;
     return true;
