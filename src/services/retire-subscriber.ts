@@ -359,9 +359,24 @@ export async function retireForSubscriber(options: {
     classTypeMap.set(cls.id, cls.credit_type_abbrev);
   }
 
+  // Payment denom. Budgets are in USD cents and are converted to token units
+  // 1:1 (cents → micro-USDC), with no price feed. So only USDC-priced sell
+  // orders are safe to buy: a REGEN-priced order would treat 1 REGEN as $1,
+  // book the leg as fully spent, and retire almost nothing (Dec 1, 2026:
+  // 56¢ leg on C02-004 order #37 paid 0.55 REGEN ≈ $0.0004). Batches with no
+  // USDC-priced order drop out and their budget goes to the remaining batches.
+  const usdcDenom = allowedDenoms.find(
+    (d) => d.display_denom === "USDC" || d.display_denom === "eUSDC" ||
+           d.bank_denom.includes("usdc") || d.bank_denom.includes("erc20")
+  );
+  const paymentDenom = usdcDenom;
+  const denomExponent = paymentDenom?.exponent ?? 6;
+  const denomBankDenom = paymentDenom?.bank_denom ?? "";
+
   const now = new Date();
   const eligibleOrders = sellOrders.filter((order) => {
     if (!selectedBatchDenoms.includes(order.batch_denom)) return false;
+    if (!denomBankDenom || order.ask_denom !== denomBankDenom) return false;
     if (order.expiration && new Date(order.expiration) <= now) return false;
     if (parseFloat(order.quantity) <= 0) return false;
     return true;
@@ -405,18 +420,6 @@ export async function retireForSubscriber(options: {
   const remainingCreditsBudget = creditsBudgetCents - priorSpentCents;
   const perBatchBudget = batchDenoms.length > 0 ? Math.floor(remainingCreditsBudget / batchDenoms.length) : 0;
   const budgetRemainder = batchDenoms.length > 0 ? remainingCreditsBudget - (perBatchBudget * batchDenoms.length) : 0;
-
-  // Payment denom preference
-  const usdcDenom = allowedDenoms.find(
-    (d) => d.display_denom === "USDC" || d.display_denom === "eUSDC" ||
-           d.bank_denom.includes("usdc") || d.bank_denom.includes("erc20")
-  );
-  const regenDenom = allowedDenoms.find(
-    (d) => d.display_denom === "REGEN" || d.bank_denom === "uregen"
-  );
-  const paymentDenom = usdcDenom ?? regenDenom ?? allowedDenoms[0];
-  const denomExponent = paymentDenom?.exponent ?? 6;
-  const denomBankDenom = paymentDenom?.bank_denom ?? "uregen";
 
   // 6. Buy and retire for each batch
   const batchResults: BatchRetirementResult[] = [];
